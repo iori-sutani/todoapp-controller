@@ -1,8 +1,14 @@
 # todoapp-controller
-// TODO(user): Add simple overview of use/purpose
+
+`TodoApp` リソースを1つ作ると、Todo API の Deployment と Service を作って動かし続ける Kubernetes Custom Controller です（kubebuilder で作成）。
 
 ## Description
-// TODO(user): An in-depth paragraph about your project and overview of use
+
+動かす Todo API と、手で Kubernetes に載せたときのマニフェスト（Step 2）は、[todo-api](https://github.com/iori-sutani/todo-api) リポジトリにあります。このリポジトリは、その手作業を Controller で自動化するためのものです（[ロードマップ](https://github.com/iori-sutani/todo-api/blob/main/docs/ROADMAP.md)の Step 3）。
+
+- spec：`replicas`、`image`、`database`（すでにある PostgreSQL の接続先）、`secretName`（`POSTGRES_PASSWORD` と `JWT_SECRET` を持つ Secret）
+- status：`readyReplicas`、`conditions`
+- 例：[config/samples/todo_v1alpha1_todoapp.yaml](config/samples/todo_v1alpha1_todoapp.yaml)
 
 ## Getting Started
 
