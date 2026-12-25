@@ -1,0 +1,14 @@
+# Step 2 の k8s/app.yaml と同じ Todo API を、TodoApp 1つで表す例。
+# DB（db という Service）と Secret（todo-secret）は、Step 2 のものがすでにある前提。
+apiVersion: todo.example.com/v1alpha1
+kind: TodoApp
+metadata:
+  name: todoapp-sample
+spec:
+  replicas: 2
+  image: todo-api:dev
+  database:
+    host: db
+    user: postgres
+    name: todo_db
+  secretName: todo-secret

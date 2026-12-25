@@ -1,0 +1,2 @@
+# WSL の make や bash でも使うので、Windows で取り出しても改行を LF のままにする。
+* text=auto eol=lf
