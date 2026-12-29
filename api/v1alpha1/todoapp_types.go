@@ -81,9 +81,9 @@ type TodoAppStatus struct {
 	// readyReplicas は、Ready（/readyz が 200）になっている Todo API の Pod の数。
 	// Controller が Deployment の status から写す。
 	// +optional
-	ReadyReplicas int32 `json:"readyReplicas,omitempty"`
+	ReadyReplicas int32 `json:"readyReplicas"` // omitempty を付けると、0 のとき kubectl get の READY が空欄になる
 
-	// conditions は、TodoApp の状態を種類ごとに表す（例：Available）。
+	// conditions は、TodoApp の状態を種類ごとに表す。今は Available だけ。
 	// +listType=map
 	// +listMapKey=type
 	// +optional

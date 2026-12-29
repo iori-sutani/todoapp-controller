@@ -25,7 +25,10 @@ import (
 	. "github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
@@ -104,14 +107,49 @@ var _ = Describe("TodoApp Controller", func() {
 		Expect(reconcileApp()).To(Succeed())
 
 		// 中身が同じ Update は resourceVersion を変えないので、resourceVersion を見ても気づけない。
-		// Create と Update が呼ばれたら失敗する client に差し替えて確かめる。
+		// Create と Update（status も）が呼ばれたら失敗する client に差し替えて確かめる。
 		r.Client = noWriteClient{k8sClient}
 		Expect(reconcileApp()).To(Succeed())
+	})
+
+	It("Deployment の status を写し、数がそろったら Available を True にする", func() {
+		getStatus := func() todov1alpha1.TodoAppStatus {
+			got := &todov1alpha1.TodoApp{}
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(app), got)).To(Succeed())
+			return got.Status
+		}
+		// envtest には Deployment コントローラーがいないので、代わりにテストが Deployment の status を書く。
+		setReady := func(n int32) {
+			d := getDeployment(Default)
+			d.Status.Replicas, d.Status.ReadyReplicas = 2, n
+			Expect(k8sClient.Status().Update(ctx, d)).To(Succeed())
+			Expect(reconcileApp()).To(Succeed())
+		}
+
+		Expect(reconcileApp()).To(Succeed())
+		status := getStatus()
+		Expect(status.ReadyReplicas).To(BeZero())
+		Expect(meta.IsStatusConditionFalse(status.Conditions, "Available")).To(BeTrue())
+		Expect(status.Conditions[0].Message).To(ContainSubstring("2個の Pod のうち0個が Ready"))
+
+		setReady(1)
+		Expect(getStatus().ReadyReplicas).To(Equal(int32(1)))
+		Expect(meta.IsStatusConditionFalse(getStatus().Conditions, "Available")).To(BeTrue())
+
+		setReady(2)
+		Expect(getStatus().ReadyReplicas).To(Equal(int32(2)))
+		Expect(meta.IsStatusConditionTrue(getStatus().Conditions, "Available")).To(BeTrue())
+
+		setReady(0)
+		Expect(getStatus().ReadyReplicas).To(BeZero())
+		Expect(meta.IsStatusConditionFalse(getStatus().Conditions, "Available")).To(BeTrue())
 	})
 
 	It("spec が変わったら Deployment を直す", func() {
 		Expect(reconcileApp()).To(Succeed())
 
+		// Reconcile が status を書いて resourceVersion が進んだので、読み直す。古いまま Update すると断られる。
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(app), app)).To(Succeed())
 		app.Spec.Replicas = new(int32(0))
 		app.Spec.Image = "todo-api:v2"
 		Expect(k8sClient.Update(ctx, app)).To(Succeed())
@@ -122,7 +160,7 @@ var _ = Describe("TodoApp Controller", func() {
 		Expect(d.Spec.Template.Spec.Containers[0].Image).To(Equal("todo-api:v2"))
 	})
 
-	It("自分が作ったものではない Deployment には触らない", func() {
+	It("自分が作ったものではない Deployment には触らず、理由を status に書く", func() {
 		labels := map[string]string{"app": "db"}
 		other := &appsv1.Deployment{
 			ObjectMeta: metav1.ObjectMeta{Name: app.Name, Namespace: namespace},
@@ -138,6 +176,29 @@ var _ = Describe("TodoApp Controller", func() {
 
 		Expect(reconcileApp()).To(MatchError(ContainSubstring("この TodoApp が作ったものではありません")))
 		Expect(getDeployment(Default).Spec.Template.Spec.Containers[0].Image).To(Equal("postgres:16"))
+
+		got := &todov1alpha1.TodoApp{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(app), got)).To(Succeed())
+		available := meta.FindStatusCondition(got.Status.Conditions, "Available")
+		Expect(available).NotTo(BeNil())
+		Expect(available.Status).To(Equal(metav1.ConditionFalse))
+		Expect(available.Reason).To(Equal("ReconcileFailed"))
+		Expect(available.Message).To(ContainSubstring("この TodoApp が作ったものではありません"))
+
+		By("ぶつかっていた Deployment がなくなれば、次の Reconcile で失敗の表示も消える")
+		Expect(k8sClient.Delete(ctx, other)).To(Succeed())
+		Expect(reconcileApp()).To(Succeed())
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(app), got)).To(Succeed())
+		Expect(meta.FindStatusCondition(got.Status.Conditions, "Available").Reason).To(Equal("ReplicasNotReady"))
+	})
+
+	It("キャッシュが古かっただけのエラーは、status に書かずにリトライに任せる", func() {
+		r.Client = alreadyExistsClient{k8sClient}
+		Expect(apierrors.IsAlreadyExists(reconcileApp())).To(BeTrue())
+
+		got := &todov1alpha1.TodoApp{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(app), got)).To(Succeed())
+		Expect(got.Status.Conditions).To(BeEmpty())
 	})
 
 	It("TodoApp がなければ、エラーにせず何もしない", func() {
@@ -167,6 +228,15 @@ var _ = Describe("TodoApp Controller", func() {
 			getService(g)
 		}, timeout).Should(Succeed())
 
+		By("Deployment の status だけを変える（Pod が Ready になったときに当たる）")
+		first.Status.Replicas, first.Status.ReadyReplicas = 2, 2
+		Expect(k8sClient.Status().Update(ctx, first)).To(Succeed())
+		Eventually(func(g Gomega) {
+			got := &todov1alpha1.TodoApp{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(app), got)).To(Succeed())
+			g.Expect(got.Status.ReadyReplicas).To(Equal(int32(2)))
+		}, timeout).Should(Succeed())
+
 		By("Deployment を消す")
 		Expect(k8sClient.Delete(ctx, first)).To(Succeed())
 		Eventually(func(g Gomega) {
@@ -191,7 +261,14 @@ var _ = Describe("TodoApp Controller", func() {
 	})
 })
 
-// noWriteClient は、Create と Update が呼ばれたらエラーを返す client。
+// alreadyExistsClient は、Create すると「もうある」と断られる client。キャッシュが古いときと同じ動きをする。
+type alreadyExistsClient struct{ client.Client }
+
+func (alreadyExistsClient) Create(_ context.Context, obj client.Object, _ ...client.CreateOption) error {
+	return apierrors.NewAlreadyExists(schema.GroupResource{Group: "apps", Resource: "deployments"}, obj.GetName())
+}
+
+// noWriteClient は、Create と Update（status も）が呼ばれたらエラーを返す client。
 type noWriteClient struct{ client.Client }
 
 func (noWriteClient) Create(_ context.Context, obj client.Object, _ ...client.CreateOption) error {
@@ -200,4 +277,14 @@ func (noWriteClient) Create(_ context.Context, obj client.Object, _ ...client.Cr
 
 func (noWriteClient) Update(_ context.Context, obj client.Object, _ ...client.UpdateOption) error {
 	return fmt.Errorf("Update が呼ばれました: %T", obj)
+}
+
+func (c noWriteClient) Status() client.SubResourceWriter {
+	return noWriteStatus{c.Client.Status()}
+}
+
+type noWriteStatus struct{ client.SubResourceWriter }
+
+func (noWriteStatus) Update(_ context.Context, obj client.Object, _ ...client.SubResourceUpdateOption) error {
+	return fmt.Errorf("status の Update が呼ばれました: %T", obj)
 }

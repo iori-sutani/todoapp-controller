@@ -18,10 +18,13 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -59,17 +62,50 @@ func (r *TodoAppReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{}, nil
 	}
 
+	deployment, err := r.sync(ctx, &app)
+	if err != nil {
+		if apierrors.IsAlreadyExists(err) || apierrors.IsConflict(err) {
+			// 手元のキャッシュが少し古かっただけで、リトライすれば直る。status を一瞬 False にしないよう、書かずに返す。
+			return ctrl.Result{}, err
+		}
+		// 理由を status に残す。書かないと、理由は Controller のログにしか出ず、TodoApp を作った人には分からない。
+		statusErr := r.updateStatus(ctx, &app, func() { setFailedStatus(&app, err) })
+		// 元のエラーも返す。返さないと、成功したことになってリトライされない。
+		return ctrl.Result{}, errors.Join(err, statusErr)
+	}
+
+	// Pod が Ready になるのをここで待つことはしない。Ready になると Deployment の status が変わり、
+	// Owns の watch でまた呼ばれるので、そのときに写す。
+	if err := r.updateStatus(ctx, &app, func() { setStatus(&app, deployment) }); err != nil {
+		return ctrl.Result{}, fmt.Errorf("status を書けません: %w", err)
+	}
+	return ctrl.Result{}, nil
+}
+
+// sync は、Deployment と Service を TodoApp の spec に合わせ、合わせたあとの Deployment を返す。
+func (r *TodoAppReconciler) sync(ctx context.Context, app *todov1alpha1.TodoApp) (*appsv1.Deployment, error) {
 	deployment := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: app.Name, Namespace: app.Namespace}}
-	if err := r.apply(ctx, &app, deployment, func() { setDeployment(deployment, &app) }); err != nil {
-		return ctrl.Result{}, fmt.Errorf("deployment を合わせられません: %w", err)
+	if err := r.apply(ctx, app, deployment, func() { setDeployment(deployment, app) }); err != nil {
+		return nil, fmt.Errorf("deployment を合わせられません: %w", err)
 	}
 
 	service := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: app.Name, Namespace: app.Namespace}}
-	if err := r.apply(ctx, &app, service, func() { setService(service, &app) }); err != nil {
-		return ctrl.Result{}, fmt.Errorf("service を合わせられません: %w", err)
+	if err := r.apply(ctx, app, service, func() { setService(service, app) }); err != nil {
+		return nil, fmt.Errorf("service を合わせられません: %w", err)
 	}
+	return deployment, nil
+}
 
-	return ctrl.Result{}, nil
+// updateStatus は、set で app.Status を書き換え、前と違うときだけ API サーバーに送る。
+// Reconcile は何度も呼ばれるので、変わっていないのに毎回書くと、API サーバーへの無駄な通信が増える。
+func (r *TodoAppReconciler) updateStatus(ctx context.Context, app *todov1alpha1.TodoApp, set func()) error {
+	before := app.Status.DeepCopy()
+	set()
+	if equality.Semantic.DeepEqual(before, &app.Status) {
+		return nil
+	}
+	// Status() を付けると /status に書く。ここから spec は変えられない。
+	return r.Status().Update(ctx, app)
 }
 
 // apply は、obj を set で決めた形に合わせ、持ち主として app を書く。

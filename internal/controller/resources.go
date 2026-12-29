@@ -22,6 +22,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -104,6 +105,44 @@ func setService(s *corev1.Service, app *todov1alpha1.TodoApp) {
 		TargetPort: intstr.FromInt32(appPort),
 		Protocol:   corev1.ProtocolTCP,
 	}}
+}
+
+// conditionAvailable は、頼まれた数の Pod がすべて Ready かを表す condition の種類。
+const conditionAvailable = "Available"
+
+// setStatus は、Deployment の状態をもとに app.Status を書き換える（API サーバーにはまだ送らない）。
+func setStatus(app *todov1alpha1.TodoApp, d *appsv1.Deployment) {
+	want, ready := ptr.Deref(d.Spec.Replicas, 1), d.Status.ReadyReplicas
+	app.Status.ReadyReplicas = ready
+
+	condition := metav1.Condition{
+		Type:    conditionAvailable,
+		Status:  metav1.ConditionTrue,
+		Reason:  "AllReplicasReady",
+		Message: fmt.Sprintf("%d個の Pod のうち%d個が Ready です", want, ready),
+		// どの版の spec を見て書いたか。metadata.generation より小さければ、まだ新しい spec を見ていない。
+		ObservedGeneration: app.Generation,
+	}
+	if ready < want {
+		condition.Status = metav1.ConditionFalse
+		condition.Reason = "ReplicasNotReady"
+		// Secret を読む権限を持たないので、原因までは書けない。調べ方だけを伝える。
+		condition.Message += "。続くときは kubectl describe pod で原因を確かめてください"
+	}
+	// 同じ種類の condition があれば書き換える。lastTransitionTime は、True と False が入れ替わったときだけ変わる。
+	meta.SetStatusCondition(&app.Status.Conditions, condition)
+}
+
+// setFailedStatus は、Deployment や Service を合わせられなかった理由を app.Status に書く。
+// readyReplicas は変えない。今の数を確かめられていないので、最後に分かっていた値のままにする。
+func setFailedStatus(app *todov1alpha1.TodoApp, err error) {
+	meta.SetStatusCondition(&app.Status.Conditions, metav1.Condition{
+		Type:               conditionAvailable,
+		Status:             metav1.ConditionFalse,
+		Reason:             "ReconcileFailed",
+		Message:            err.Error(),
+		ObservedGeneration: app.Generation,
+	})
 }
 
 // envFor は、アプリに渡す環境変数。

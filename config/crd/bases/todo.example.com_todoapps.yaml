@@ -104,7 +104,7 @@ spec:
             description: status defines the observed state of TodoApp
             properties:
               conditions:
-                description: conditions は、TodoApp の状態を種類ごとに表す（例：Available）。
+                description: conditions は、TodoApp の状態を種類ごとに表す。今は Available だけ。
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
