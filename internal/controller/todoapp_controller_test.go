@@ -18,79 +18,186 @@ package controller
 
 import (
 	"context"
+	"fmt"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	"k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/types"
-	"sigs.k8s.io/controller-runtime/pkg/reconcile"
-
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/scheme"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	todov1alpha1 "github.com/iori-sutani/todoapp-controller/api/v1alpha1"
 )
 
+// envtest で動くのは API サーバーと etcd だけ。Deployment コントローラーもガベージコレクターもいないので、
+// Pod は作られず、TodoApp を消しても Deployment は残る。ここでは自作の Controller がすることだけを確かめる。
 var _ = Describe("TodoApp Controller", func() {
-	Context("When reconciling a resource", func() {
-		const (
-			resourceName      = "test-resource"
-			resourceNamespace = "default"
-		)
+	var (
+		namespace string
+		app       *todov1alpha1.TodoApp
+		r         *TodoAppReconciler
+	)
 
-		ctx := context.Background()
+	// テストごとに新しい namespace を使い、前のテストで残ったものとまざらないようにする。
+	BeforeEach(func() {
+		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "todoapp-test-"}}
+		Expect(k8sClient.Create(ctx, ns)).To(Succeed())
+		namespace = ns.Name
 
-		typeNamespacedName := types.NamespacedName{
-			Name:      resourceName,
-			Namespace: resourceNamespace,
+		app = &todov1alpha1.TodoApp{
+			ObjectMeta: metav1.ObjectMeta{Name: "shop-a", Namespace: namespace},
+			Spec: todov1alpha1.TodoAppSpec{
+				Replicas:   new(int32(2)),
+				Image:      "todo-api:dev",
+				Database:   todov1alpha1.DatabaseSpec{Host: "db", User: "postgres", Name: "todo_db"},
+				SecretName: "todo-secret",
+			},
 		}
-		todoapp := &todov1alpha1.TodoApp{}
+		Expect(k8sClient.Create(ctx, app)).To(Succeed())
+		r = &TodoAppReconciler{Client: k8sClient, Scheme: scheme.Scheme}
+	})
 
-		BeforeEach(func() {
-			By("creating the custom resource for the Kind TodoApp")
-			err := k8sClient.Get(ctx, typeNamespacedName, todoapp)
-			if err != nil && errors.IsNotFound(err) {
-				resource := &todov1alpha1.TodoApp{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      resourceName,
-						Namespace: resourceNamespace,
-					},
-					// image・database・secretName は必須なので、入れないと API サーバーが作成を断る。
-					Spec: todov1alpha1.TodoAppSpec{
-						Image: "todo-api:dev",
-						Database: todov1alpha1.DatabaseSpec{
-							Host: "db",
-							User: "postgres",
-							Name: "todo_db",
-						},
-						SecretName: "todo-secret",
-					},
-				}
-				Expect(k8sClient.Create(ctx, resource)).To(Succeed())
-			}
+	reconcileApp := func() error {
+		_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(app)})
+		return err
+	}
+	getDeployment := func(g Gomega) *appsv1.Deployment {
+		d := &appsv1.Deployment{}
+		g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(app), d)).To(Succeed())
+		return d
+	}
+	getService := func(g Gomega) *corev1.Service {
+		s := &corev1.Service{}
+		g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(app), s)).To(Succeed())
+		return s
+	}
+
+	It("なければ Deployment と Service を作り、持ち主を書く", func() {
+		Expect(reconcileApp()).To(Succeed())
+
+		d := getDeployment(Default)
+		Expect(*d.Spec.Replicas).To(Equal(int32(2)))
+		Expect(metav1.IsControlledBy(d, app)).To(BeTrue())
+		c := d.Spec.Template.Spec.Containers[0]
+		Expect(c.Image).To(Equal("todo-api:dev"))
+		Expect(c.LivenessProbe.HTTPGet.Path).To(Equal("/healthz"))
+		Expect(c.ReadinessProbe.HTTPGet.Path).To(Equal("/readyz"))
+		// パスワードは DATABASE_URL より前にないと、$(...) が文字のまま残る。
+		Expect(c.Env[0].Name).To(Equal("POSTGRES_PASSWORD"))
+		Expect(c.Env[0].ValueFrom.SecretKeyRef.Name).To(Equal("todo-secret"))
+		Expect(c.Env[1].Value).To(Equal(
+			"host=db port=5432 user=postgres password=$(POSTGRES_PASSWORD) dbname=todo_db sslmode=disable"))
+
+		s := getService(Default)
+		Expect(metav1.IsControlledBy(s, app)).To(BeTrue())
+		// Service の selector が Pod のラベルと違うと、どこにも届かない。
+		Expect(s.Spec.Selector).To(Equal(d.Spec.Template.Labels))
+	})
+
+	It("同じなら、何度呼ばれても Update を送らない", func() {
+		Expect(reconcileApp()).To(Succeed())
+
+		// 中身が同じ Update は resourceVersion を変えないので、resourceVersion を見ても気づけない。
+		// Create と Update が呼ばれたら失敗する client に差し替えて確かめる。
+		r.Client = noWriteClient{k8sClient}
+		Expect(reconcileApp()).To(Succeed())
+	})
+
+	It("spec が変わったら Deployment を直す", func() {
+		Expect(reconcileApp()).To(Succeed())
+
+		app.Spec.Replicas = new(int32(0))
+		app.Spec.Image = "todo-api:v2"
+		Expect(k8sClient.Update(ctx, app)).To(Succeed())
+		Expect(reconcileApp()).To(Succeed())
+
+		d := getDeployment(Default)
+		Expect(*d.Spec.Replicas).To(Equal(int32(0)))
+		Expect(d.Spec.Template.Spec.Containers[0].Image).To(Equal("todo-api:v2"))
+	})
+
+	It("自分が作ったものではない Deployment には触らない", func() {
+		labels := map[string]string{"app": "db"}
+		other := &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{Name: app.Name, Namespace: namespace},
+			Spec: appsv1.DeploymentSpec{
+				Selector: &metav1.LabelSelector{MatchLabels: labels},
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Labels: labels},
+					Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "postgres", Image: "postgres:16"}}},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, other)).To(Succeed())
+
+		Expect(reconcileApp()).To(MatchError(ContainSubstring("この TodoApp が作ったものではありません")))
+		Expect(getDeployment(Default).Spec.Template.Spec.Containers[0].Image).To(Equal("postgres:16"))
+	})
+
+	It("TodoApp がなければ、エラーにせず何もしない", func() {
+		Expect(k8sClient.Delete(ctx, app)).To(Succeed())
+		Expect(reconcileApp()).To(Succeed())
+	})
+
+	// ここだけは Reconcile を直接呼ばず、Manager を動かす。watch（For と Owns）から呼ばれることを確かめるため。
+	It("Deployment を消されたり書き換えられたりしたら、知らせを受けて元に戻す", func() {
+		mgr, err := ctrl.NewManager(cfg, ctrl.Options{
+			Scheme:  scheme.Scheme,
+			Metrics: metricsserver.Options{BindAddress: "0"},
+			// ほかのテストの TodoApp には触らないように、この namespace だけを見る。
+			Cache: cache.Options{DefaultNamespaces: map[string]cache.Config{namespace: {}}},
 		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect((&TodoAppReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme()}).SetupWithManager(mgr)).To(Succeed())
+		go func() {
+			defer GinkgoRecover()
+			Expect(mgr.Start(ctx)).To(Succeed())
+		}()
 
-		AfterEach(func() {
-			// TODO(user): Cleanup logic after each test, like removing the resource instance.
-			resource := &todov1alpha1.TodoApp{}
-			err := k8sClient.Get(ctx, typeNamespacedName, resource)
-			Expect(err).NotTo(HaveOccurred())
+		const timeout = 10 * time.Second
+		var first *appsv1.Deployment
+		Eventually(func(g Gomega) {
+			first = getDeployment(g)
+			getService(g)
+		}, timeout).Should(Succeed())
 
-			By("Cleanup the specific resource instance TodoApp")
-			Expect(k8sClient.Delete(ctx, resource)).To(Succeed())
-		})
-		It("should successfully reconcile the resource", func() {
-			By("Reconciling the created resource")
-			controllerReconciler := &TodoAppReconciler{
-				Client: k8sClient,
-				Scheme: k8sClient.Scheme(),
-			}
+		By("Deployment を消す")
+		Expect(k8sClient.Delete(ctx, first)).To(Succeed())
+		Eventually(func(g Gomega) {
+			g.Expect(getDeployment(g).UID).NotTo(Equal(first.UID))
+		}, timeout).Should(Succeed())
 
-			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{
-				NamespacedName: typeNamespacedName,
-			})
-			Expect(err).NotTo(HaveOccurred())
-			// TODO(user): Add more specific assertions depending on your controller's reconciliation logic.
-			// Example: If you expect a certain status condition after reconciliation, verify it here.
-		})
+		By("kubectl scale のように、replicas を直接 5 にする")
+		d := getDeployment(Default)
+		patch := client.MergeFrom(d.DeepCopy())
+		d.Spec.Replicas = new(int32(5))
+		Expect(k8sClient.Patch(ctx, d, patch)).To(Succeed())
+		Eventually(func(g Gomega) {
+			g.Expect(*getDeployment(g).Spec.Replicas).To(Equal(int32(2)))
+		}, timeout).Should(Succeed())
+
+		By("Service を消す")
+		s := getService(Default)
+		Expect(k8sClient.Delete(ctx, s)).To(Succeed())
+		Eventually(func(g Gomega) {
+			g.Expect(getService(g).UID).NotTo(Equal(s.UID))
+		}, timeout).Should(Succeed())
 	})
 })
+
+// noWriteClient は、Create と Update が呼ばれたらエラーを返す client。
+type noWriteClient struct{ client.Client }
+
+func (noWriteClient) Create(_ context.Context, obj client.Object, _ ...client.CreateOption) error {
+	return fmt.Errorf("Create が呼ばれました: %T", obj)
+}
+
+func (noWriteClient) Update(_ context.Context, obj client.Object, _ ...client.UpdateOption) error {
+	return fmt.Errorf("Update が呼ばれました: %T", obj)
+}
